@@ -1,0 +1,96 @@
+# Multi-account
+
+To support several Nostr accounts in one app, create one `MarmotClient` per account, each with its own database. This page shows how to build them and how to switch between accounts cleanly.
+
+::: danger Never share a database between accounts
+The client's `database` holds MLS secrets and key package private keys. If two accounts share it, they leak key material to each other and corrupt each other's group state.
+:::
+
+## Create an isolated database for each account
+
+Give each account its own IndexedDB prefix or SQLite file:
+
+```typescript
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
+
+export function storageForAccount(pubkey: string) {
+  return { database: indexedDBDatabase({ prefix: `marmot:${pubkey}` }) };
+}
+```
+
+See [Storage](/client/storage) for the SQLite adapter and for writing your own.
+
+## Create a client for an account
+
+The network adapter can be shared across accounts. The signer, the database and the key package slot (`clientId`) belong to the account:
+
+```typescript
+import { MarmotClient } from "@internet-privacy/marmot-ts";
+
+function createClientForAccount(account: Account) {
+  return new MarmotClient({
+    signer: account.signer,
+    network: sharedNetwork,
+    // 32 random bytes as lowercase hex, generated once per account on this
+    // device and persisted (see Key packages).
+    clientId: account.keyPackageSlot,
+    ...storageForAccount(account.pubkey),
+  });
+}
+```
+
+## Start and stop an account session
+
+Each client needs its own background sync. Keep the handles so you can stop them later:
+
+```typescript
+import type { Unsubscribable } from "@internet-privacy/marmot-ts/client";
+
+interface AccountSession {
+  client: MarmotClient;
+  inviteSync: Unsubscribable;
+  watchers: AbortController;
+}
+
+async function startSession(account: Account): Promise<AccountSession> {
+  const client = createClientForAccount(account);
+  client.groups.connectAll();
+  await client.groups.loadAll();
+  return {
+    client,
+    inviteSync: await client.invites.listen(account.inboxRelays),
+    // Pass watchers.signal to every watch() your UI starts for this account.
+    watchers: new AbortController(),
+  };
+}
+
+async function stopSession(session: AccountSession) {
+  session.watchers.abort();
+  session.client.groups.disconnectAll();
+  session.inviteSync.unsubscribe();
+  for (const group of session.client.groups.loaded)
+    await session.client.groups.unload(group.id);
+}
+```
+
+`unload()` disposes each group's timers and queued outbound work but keeps its persisted state, so the group loads again the next time the account is opened.
+
+## Switch accounts
+
+Stop the old session completely before starting the new one. Otherwise the old client keeps ingesting into the old account's storage in the background:
+
+```typescript
+let current: AccountSession | null = null;
+
+async function switchAccount(account: Account) {
+  if (current) await stopSession(current);
+  current = await startSession(account);
+  return current.client;
+}
+```
+
+In UI frameworks, store the active client in state and make every watcher depend on it. When the client changes, the cleanup cancels the old watchers (see [UI frameworks](/client/ui-frameworks#cancel-watchers-with-signal)).
+
+## Remove an account
+
+To sign out and forget an account, stop its session and then delete its storage and its rumor databases, for example by dropping the `marmot-${pubkey}` database and its history databases.

@@ -2,8 +2,22 @@
   "extends": "./tsconfig.build.json",
   "compilerOptions": {
     "noEmit": true,
+    "paths": {
+      "@internet-privacy/marmot-ts/client": ["./src/client/index.ts"],
+      "@internet-privacy/marmot-ts/core": ["./src/core/index.ts"],
+      "@internet-privacy/marmot-ts/databases/sqlite": [
+        "./src/databases/sqlite/index.ts"
+      ],
+      "@internet-privacy/marmot-ts/databases/filesystem": [
+        "./src/databases/filesystem/index.ts"
+      ],
+      "@internet-privacy/marmot-ts/databases/migrate-v0.9": [
+        "./src/databases/migrate-v0-9/index.ts"
+      ]
+    },
+    "rootDir": ".",
     "types": ["vitest", "vitest/globals", "node"]
   },
-  "include": ["src/**/*.ts"],
+  "include": ["src/**/*.ts", "cli/src/**/*.ts"],
   "exclude": []
 }

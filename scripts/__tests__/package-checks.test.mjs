@@ -4,8 +4,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { afterEach, test as baseTest, vi } from "vitest";
 import { isForkSpecifier, moduleReferences } from "../package-checks.mjs";
+
+// The fixtures spawn the Node executable, which Bun and Deno cannot stand in
+// for, so skip these tests on those runtimes.
+const test = baseTest.skipIf(
+  Boolean(process.versions.bun || process.versions.deno),
+);
+// Each test spawns Node several times, longer than vitest's default timeout.
+vi.setConfig({ testTimeout: 60_000 });
+// The fixtures spawn synchronously, so without a turn of the event loop
+// between tests the whole file (over a minute on CI) never lets the worker
+// read vitest's RPC replies, and vitest fails the run with `Timeout calling
+// "onTaskUpdate"` even though every test passed.
+afterEach(() => new Promise((resolve) => setTimeout(resolve, 0)));
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const originals = [
@@ -376,14 +389,14 @@ for (const [name, mutate, message] of [
     (pkg) => {
       pkg.dependencies["@hpke/core"] = "9.0.0";
     },
-    'expected dependencies["@hpke/core"] === "1.9.0"',
+    'expected dependencies["@hpke/core"] === "1.10.1"',
   ],
   [
     "peer version",
     (pkg) => {
       pkg.peerDependencies["@hpke/ml-kem"] = "9.0.0";
     },
-    'expected peerDependencies["@hpke/ml-kem"] === "0.3.0"',
+    'expected peerDependencies["@hpke/ml-kem"] === "0.3.1"',
   ],
   [
     "optional peer metadata",

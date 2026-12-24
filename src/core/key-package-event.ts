@@ -12,3 +12,5 @@ export * from "./key-package-event-delete.js";
 
 // Tag-vs-KeyPackage consistency check run before inviting from an event.
 export * from "./key-package-event-validate.js";
+// Current-publication-per-slot selection for inviters.
+export { selectCurrentKeyPackages } from "./key-package-event-select.js";

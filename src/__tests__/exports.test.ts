@@ -1,5 +1,9 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { defaultCredentialTypes } from "ts-mls";
+import {
+  AuthenticationService,
+  Credential,
+  defaultCredentialTypes,
+} from "ts-mls";
 import ts from "typescript";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
@@ -24,11 +28,26 @@ import * as mlsExports from "../mls.js";
 import * as clientExports from "../client/index.js";
 import * as coreExports from "../core/index.js";
 import * as engineExports from "../engine/index.js";
-import * as extraExports from "../extra/index.js";
 import * as utilsExports from "../utils/index.js";
 import * as auditExports from "../audit/index.js";
+import * as indexedDBExports from "../databases/indexeddb/index.js";
+import * as sqliteExports from "../databases/sqlite/index.js";
+import * as fileSystemExports from "../databases/filesystem/index.js";
+import * as migrateV09Exports from "../databases/migrate-v0-9/index.js";
 import * as extraAuditNodeExports from "../extra/audit/node.js";
 import * as extraAuditBrowserExports from "../extra/audit/browser.js";
+
+/** Runs one credential through the batch authentication API. */
+async function authenticates(
+  service: AuthenticationService,
+  credential: Credential,
+  signaturePublicKey: Uint8Array,
+): Promise<boolean> {
+  const result = await service.validateCredentialBatch([
+    [{ credential, signaturePublicKey }],
+  ]);
+  return result.kind === "ok";
+}
 
 type RootSignatureTypes =
   | StateNotification
@@ -289,7 +308,10 @@ const PUBLIC_NAMESPACES: Record<string, Record<string, unknown>> = {
   "./core": coreExports,
   "./engine": engineExports,
   "./audit": auditExports,
-  "./extra": extraExports,
+  "./databases/indexeddb": indexedDBExports,
+  "./databases/sqlite": sqliteExports,
+  "./databases/filesystem": fileSystemExports,
+  "./databases/migrate-v0.9": migrateV09Exports,
   "./extra/audit/node": extraAuditNodeExports,
   "./extra/audit/browser": extraAuditBrowserExports,
   "./utils": utilsExports,
@@ -302,7 +324,10 @@ const REPRESENTATIVE_EXPORTS: Record<string, string> = {
   "./core": "createSimpleGroup",
   "./engine": "MarmotGroupEngine",
   "./audit": "noopAuditSink",
-  "./extra": "InMemoryKeyValueStore",
+  "./databases/indexeddb": "indexedDBDatabase",
+  "./databases/sqlite": "sqliteDatabase",
+  "./databases/filesystem": "fileSystemMediaCache",
+  "./databases/migrate-v0.9": "migrateV09Database",
   "./extra/audit/node": "NodeJsonlAuditRecorder",
   "./extra/audit/browser": "AutoBrowserAuditWriter",
   "./utils": "normalizeRelayUrl",
@@ -364,7 +389,10 @@ describe("exports", () => {
       "./core",
       "./engine",
       "./audit",
-      "./extra",
+      "./databases/indexeddb",
+      "./databases/sqlite",
+      "./databases/filesystem",
+      "./databases/migrate-v0.9",
       "./extra/audit/node",
       "./extra/audit/browser",
       "./utils",
@@ -580,10 +608,10 @@ describe("exports", () => {
       "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
     );
     await expect(
-      service.validateCredential(credential, new Uint8Array()),
+      authenticates(service, credential, new Uint8Array()),
     ).resolves.toBe(true);
     await expect(
-      service.validateCredential(credential, new Uint8Array(32)),
+      authenticates(service, credential, new Uint8Array(32)),
     ).resolves.toBe(true);
     for (const identity of [
       new Uint8Array(31),
@@ -591,14 +619,12 @@ describe("exports", () => {
       new Uint8Array(32).fill(0xbb),
     ]) {
       await expect(
-        service.validateCredential(
-          { ...credential, identity },
-          new Uint8Array(),
-        ),
+        authenticates(service, { ...credential, identity }, new Uint8Array()),
       ).resolves.toBe(false);
     }
     await expect(
-      service.validateCredential(
+      authenticates(
+        service,
         { credentialType: defaultCredentialTypes.x509, certificates: [] },
         new Uint8Array(),
       ),
@@ -631,6 +657,7 @@ describe("exports", () => {
         "AUTHORIZATION_PROOF_MAX_CREATED_AT",
         "AccountIdentityProofError",
         "AuthorizationProofError",
+        "BACKFILL_ASSUMED_MIN_RELAY_CAP",
         "BLOSSOM_LOCATOR_KIND",
         "BLOSSOM_LOCATOR_KIND_V1",
         "BLOSSOM_LOCATOR_KIND_V2",
@@ -671,8 +698,6 @@ describe("exports", () => {
         "GroupImageIntegrityError",
         "GroupImageService",
         "GroupMediaService",
-        "GroupMediaStore",
-        "GroupRumorHistory",
         "GroupRuntime",
         "GroupSession",
         "GroupTerminalError",
@@ -691,15 +716,22 @@ describe("exports", () => {
         "KeyPackageEventMetadataError",
         "KeyPackageManager",
         "KeyPackageNotFoundError",
+        "KeyPackagePublishError",
         "KeyPackagePublisher",
         "KeyPackageRotatePreconditionError",
         "KeyPackageStore",
         "LAST_RESORT_EXTENSION_TYPE",
+        "MAX_MEDIA_BLOB_BYTES",
         "MAX_VARINT",
         "MarmotClient",
         "MarmotGroup",
         "MarmotGroupEngine",
         "MediaAttachmentRejection",
+        "MediaHttpError",
+        "MediaManager",
+        "MediaUnavailableError",
+        "MemoryAccountDatabase",
+        "MemoryGroupDatabases",
         "MissingRelayError",
         "MissingSlotIdentifierError",
         "NIP65_RELAY_LIST_KIND",
@@ -713,6 +745,7 @@ describe("exports", () => {
         "NostrWelcomeDelivery",
         "Proposals",
         "PublicationUncertainError",
+        "RumorDatabase",
         "SAFE_AAD_COMPONENT_ID",
         "SUPPORTED_APP_COMPONENT_IDS",
         "SUPPORTED_LOCATOR_KINDS",
@@ -721,12 +754,14 @@ describe("exports", () => {
         "accountIdentityProofTemplate",
         "adminPolicyEntry",
         "agentTextStreamEntry",
+        "appComponentName",
         "appComponentsEntry",
         "assertCurrentGroupAccountIdentityProofProfile",
         "assertNoAccountIdentityProofComponent",
         "authorizationProofEventId",
         "buildAppDataDictionary",
         "buildAuthorizationProofEvent",
+        "buildCommitHistory",
         "buildFallbackFetchUrls",
         "buildFallbackFetchUrlsV1",
         "buildForkTreeView",
@@ -746,6 +781,8 @@ describe("exports", () => {
         "commitOrderingPriority",
         "compareBranchScores",
         "compareCommitOrderingKeys",
+        "compareMessages",
+        "compileMessageFilter",
         "componentEntry",
         "convergenceOutcomeToCategory",
         "createAdminCommitPolicyCallback",
@@ -764,14 +801,13 @@ describe("exports", () => {
         "createKeyPackageEvent",
         "createNip65RelayListEvent",
         "createSimpleGroup",
-        "createThreeMonthLifetime",
         "createWelcomeRumor",
         "decideCommitAuthorization",
         "decodeAdminPolicyV1",
         "decodeAgentTextStreamQuicPolicyV1",
         "decodeAuthorizationProof",
+        "decodeBase64Content",
         "decodeComponentsList",
-        "decodeContent",
         "decodeEncryptedMediaPolicyV1",
         "decodeEncryptedMediaPolicyV2",
         "decodeGroupAvatarUrlV1",
@@ -799,9 +835,7 @@ describe("exports", () => {
         "deriveMediaEncryptionKeyV2",
         "deriveMediaFileKey",
         "deserializeApplicationData",
-        "deserializeApplicationRumor",
         "deserializeClientState",
-        "detectEncoding",
         "diffChangedLeaves",
         "disposition",
         "downloadMediaAttachment",
@@ -809,8 +843,9 @@ describe("exports", () => {
         "encodeAdminPolicyV1",
         "encodeAgentTextStreamQuicPolicyV1",
         "encodeAuthorizationProof",
+        "encodeBase64Content",
+        "encodeBlossomAuthorization",
         "encodeComponentsList",
-        "encodeContent",
         "encodeEncryptedMediaPolicyV1",
         "encodeEncryptedMediaPolicyV2",
         "encodeGroupAvatarUrlV1",
@@ -830,14 +865,18 @@ describe("exports", () => {
         "encryptedMediaBlossomDefault",
         "encryptedMediaBlossomDefaultV1",
         "encryptedMediaBlossomDefaultV2",
+        "encryptedMediaCache",
         "encryptedMediaEntry",
         "encryptedMediaEntryV1",
         "encryptedMediaEntryV2",
-        "ensureLastResortExtension",
         "ensureMarmotCapabilities",
         "evaluateKeyPackageForGroup",
+        "exportMediaSecret",
         "extendedExtensionTypes",
         "fetchGroupImageTransport",
+        "fetchMediaAttachment",
+        "fetchPagedBackfill",
+        "filterDeletedKeyPackages",
         "formatMlsTimestamp",
         "generateKeyPackage",
         "getAdminPolicy",
@@ -846,7 +885,6 @@ describe("exports", () => {
         "getComponentData",
         "getCredentialLeafNodeIndexes",
         "getCredentialPubkey",
-        "getEncodingTag",
         "getEncryptedMediaPolicy",
         "getEncryptedMediaPolicyV1",
         "getEncryptedMediaPolicyV2",
@@ -857,7 +895,6 @@ describe("exports", () => {
         "getGroupImageSource",
         "getGroupLifecycle",
         "getGroupMemberPubkeys",
-        "getGroupMembers",
         "getGroupProfile",
         "getGroupProfileSupport",
         "getInboxRelays",
@@ -883,6 +920,8 @@ describe("exports", () => {
         "getNostrRouting",
         "getPubkeyLeafNodeIndexes",
         "getPubkeyLeafNodes",
+        "getSupportedCapabilities",
+        "getSupportedCiphersuites",
         "getTagValue",
         "getWelcome",
         "getWelcomeGroupRelays",
@@ -896,6 +935,7 @@ describe("exports", () => {
         "groupWithdrawnNotificationsByCommit",
         "hasAccountIdentityProofMaterial",
         "hasAck",
+        "indexTags",
         "ingestResultDisposition",
         "inputCategories",
         "isAppPayloadExpired",
@@ -903,10 +943,10 @@ describe("exports", () => {
         "isBranchEligible",
         "isCommitMessage",
         "isHexKey",
-        "isLastResortExtension",
         "isLifetimeCurrentWithGrace",
         "isLifetimeValid",
         "isLifetimeWithinCap",
+        "isMessageExpired",
         "isProposalMessage",
         "isReusableKeyPackage",
         "isSameCredential",
@@ -920,17 +960,26 @@ describe("exports", () => {
         "makeLeafAppComponentsExtension",
         "marmotAuthService",
         "marmotRequiredCapabilitiesExtension",
+        "matchesMessage",
         "mayApplyRetainedInbound",
         "mayPrepareLocalCommit",
         "mayRunForkDetection",
+        "mediaCacheKeyFromPassphrase",
         "mediaSourceStateToken",
+        "mediaTransferTimeoutMs",
+        "membersLackingProposalSupport",
+        "memoryDatabase",
+        "memoryGroupDatabase",
+        "memoryMediaCache",
         "messageRetentionEntry",
+        "messageRow",
         "missingGroupRequirements",
         "mlsSignatureSchemeForCiphersuite",
         "normalizeConvergencePolicy",
         "normalizeRelayUrl",
         "nostrRoutingEntry",
         "nostrTransportBinding",
+        "objectUrlsSupported",
         "parseHistoricalMediaImetaTag",
         "parseMediaAttachment",
         "parseMediaImetaTag",
@@ -947,14 +996,19 @@ describe("exports", () => {
         "requiredRetainedEpochs",
         "resolveMediaFetchUrls",
         "resolveMediaFetchUrlsV1",
+        "rumorOfRow",
+        "safeMediaFilename",
         "scoreBranch",
         "selectCanonicalBranch",
+        "selectCurrentKeyPackages",
         "selectFairQueuedStateIntent",
         "selectFetchableLocators",
         "selectFetchableLocatorsV1",
+        "selectMessages",
         "serializeApplicationRumor",
         "serializeClientState",
         "sortGroupCommits",
+        "supportsAccountIdentityProof",
         "transitionLifecycle",
         "unixNow",
         "validateAddProposalAccountIdentityProofs",
@@ -983,11 +1037,10 @@ describe("./client exports", () => {
   it("should export the expected members", () => {
     expect(Object.keys(clientExports).sort()).toMatchInlineSnapshot(`
       [
+        "BACKFILL_ASSUMED_MIN_RELAY_CAP",
         "BoundedIdCache",
         "GroupImageService",
         "GroupMediaService",
-        "GroupMediaStore",
-        "GroupRumorHistory",
         "GroupRuntime",
         "GroupSession",
         "GroupTerminalError",
@@ -995,11 +1048,18 @@ describe("./client exports", () => {
         "InviteManager",
         "KeyPackageManager",
         "KeyPackageNotFoundError",
+        "KeyPackagePublishError",
         "KeyPackagePublisher",
         "KeyPackageRotatePreconditionError",
         "KeyPackageStore",
+        "MAX_MEDIA_BLOB_BYTES",
         "MarmotClient",
         "MarmotGroup",
+        "MediaHttpError",
+        "MediaManager",
+        "MediaUnavailableError",
+        "MemoryAccountDatabase",
+        "MemoryGroupDatabases",
         "MissingRelayError",
         "MissingSlotIdentifierError",
         "NoGroupRelaysError",
@@ -1007,7 +1067,11 @@ describe("./client exports", () => {
         "NostrWelcomeDelivery",
         "Proposals",
         "PublicationUncertainError",
+        "RumorDatabase",
+        "buildCommitHistory",
         "buildForkTreeView",
+        "compareMessages",
+        "compileMessageFilter",
         "createAdminCommitPolicyCallback",
         "createApplicationMessageIntent",
         "createBlossomMediaTransport",
@@ -1015,10 +1079,26 @@ describe("./client exports", () => {
         "createInviteIntent",
         "downloadMediaAttachment",
         "downloadMessageMedia",
+        "encodeBlossomAuthorization",
+        "encryptedMediaCache",
         "fetchGroupImageTransport",
+        "fetchMediaAttachment",
+        "fetchPagedBackfill",
+        "indexTags",
         "ingestResultDisposition",
+        "isMessageExpired",
+        "matchesMessage",
+        "mediaCacheKeyFromPassphrase",
+        "mediaTransferTimeoutMs",
+        "memoryDatabase",
+        "memoryGroupDatabase",
+        "memoryMediaCache",
+        "messageRow",
+        "objectUrlsSupported",
         "prepareMediaMessage",
+        "rumorOfRow",
         "selectFairQueuedStateIntent",
+        "selectMessages",
       ]
     `);
   });
@@ -1109,6 +1189,7 @@ describe("./core exports", () => {
         "accountIdentityProofTemplate",
         "adminPolicyEntry",
         "agentTextStreamEntry",
+        "appComponentName",
         "appComponentsEntry",
         "assertCurrentGroupAccountIdentityProofProfile",
         "assertNoAccountIdentityProofComponent",
@@ -1177,7 +1258,6 @@ describe("./core exports", () => {
         "deriveMediaEncryptionKeyV2",
         "deriveMediaFileKey",
         "deserializeApplicationData",
-        "deserializeApplicationRumor",
         "deserializeClientState",
         "diffChangedLeaves",
         "disposition",
@@ -1207,10 +1287,11 @@ describe("./core exports", () => {
         "encryptedMediaEntry",
         "encryptedMediaEntryV1",
         "encryptedMediaEntryV2",
-        "ensureLastResortExtension",
         "ensureMarmotCapabilities",
         "evaluateKeyPackageForGroup",
+        "exportMediaSecret",
         "extendedExtensionTypes",
+        "filterDeletedKeyPackages",
         "generateKeyPackage",
         "getAdminPolicy",
         "getAgentTextStreamPolicy",
@@ -1228,7 +1309,6 @@ describe("./core exports", () => {
         "getGroupImageSource",
         "getGroupLifecycle",
         "getGroupMemberPubkeys",
-        "getGroupMembers",
         "getGroupProfile",
         "getGroupProfileSupport",
         "getInboxRelays",
@@ -1254,6 +1334,8 @@ describe("./core exports", () => {
         "getNostrRouting",
         "getPubkeyLeafNodeIndexes",
         "getPubkeyLeafNodes",
+        "getSupportedCapabilities",
+        "getSupportedCiphersuites",
         "getWelcome",
         "getWelcomeGroupRelays",
         "getWelcomeKeyPackageEventId",
@@ -1270,7 +1352,6 @@ describe("./core exports", () => {
         "isBranchEligible",
         "isCommitMessage",
         "isHexKey",
-        "isLastResortExtension",
         "isProposalMessage",
         "isReusableKeyPackage",
         "isSameCredential",
@@ -1287,6 +1368,7 @@ describe("./core exports", () => {
         "mayPrepareLocalCommit",
         "mayRunForkDetection",
         "mediaSourceStateToken",
+        "membersLackingProposalSupport",
         "messageRetentionEntry",
         "missingGroupRequirements",
         "mlsSignatureSchemeForCiphersuite",
@@ -1308,13 +1390,16 @@ describe("./core exports", () => {
         "requiredRetainedEpochs",
         "resolveMediaFetchUrls",
         "resolveMediaFetchUrlsV1",
+        "safeMediaFilename",
         "scoreBranch",
         "selectCanonicalBranch",
+        "selectCurrentKeyPackages",
         "selectFetchableLocators",
         "selectFetchableLocatorsV1",
         "serializeApplicationRumor",
         "serializeClientState",
         "sortGroupCommits",
+        "supportsAccountIdentityProof",
         "transitionLifecycle",
         "validateAddProposalAccountIdentityProofs",
         "validateAdminLeafCoupling",
@@ -1355,14 +1440,8 @@ describe("./engine exports", () => {
         "UnsupportedGroupProfileError",
         "collectWitnessesAt",
         "createAdminCommitPolicyCallback",
-        "decodeDisbandConvergence",
-        "decodeDisbandRequest",
         "decodeOwnCommitRecord",
         "deriveStateNotifications",
-        "disbandConvergenceKey",
-        "disbandRequestKey",
-        "encodeDisbandConvergence",
-        "encodeDisbandRequest",
         "encodeOwnCommitRecord",
         "groupWithdrawnNotificationsByCommit",
         "ingestEnvelopes",
@@ -1373,6 +1452,8 @@ describe("./engine exports", () => {
         "refreshConvergencePass",
         "requiredComponentIdsOf",
         "resolveCandidateParent",
+        "validateDisbandConvergence",
+        "validateDisbandRequest",
         "validatePreApplyProposals",
         "withCapturedProposals",
       ]
@@ -1380,14 +1461,45 @@ describe("./engine exports", () => {
   });
 });
 
-describe("./extra exports", () => {
+describe("./databases/indexeddb exports", () => {
   it("should export the expected members", () => {
-    expect(Object.keys(extraExports).sort()).toMatchInlineSnapshot(`
+    expect(Object.keys(indexedDBExports).sort()).toMatchInlineSnapshot(`
       [
-        "EncryptedKeyValueStore",
-        "InMemoryKeyValueStore",
-        "KeyValueRumorHistoryBackend",
-        "makeKeyValueRumorHistoryFactory",
+        "indexedDBDatabase",
+        "indexedDBMediaCache",
+      ]
+    `);
+  });
+});
+
+describe("./databases/sqlite exports", () => {
+  it("should export the expected members", () => {
+    expect(Object.keys(sqliteExports).sort()).toMatchInlineSnapshot(`
+      [
+        "sqliteDatabase",
+      ]
+    `);
+  });
+});
+
+describe("./databases/filesystem exports", () => {
+  it("should export the expected members", () => {
+    expect(Object.keys(fileSystemExports).sort()).toMatchInlineSnapshot(`
+      [
+        "fileSystemMediaCache",
+      ]
+    `);
+  });
+});
+
+describe("./databases/migrate-v0.9 exports", () => {
+  it("should export the expected members", () => {
+    expect(Object.keys(migrateV09Exports).sort()).toMatchInlineSnapshot(`
+      [
+        "legacyJsonReviver",
+        "legacyJsonStore",
+        "legacyKeyValueMessages",
+        "migrateV09Database",
       ]
     `);
   });
@@ -1399,12 +1511,9 @@ describe("./utils exports", () => {
       [
         "createDefaultKeyPackageLifetime",
         "createGiftWrap",
-        "createThreeMonthLifetime",
-        "decodeContent",
-        "detectEncoding",
-        "encodeContent",
+        "decodeBase64Content",
+        "encodeBase64Content",
         "formatMlsTimestamp",
-        "getEncodingTag",
         "getTagValue",
         "hasAck",
         "isLifetimeCurrentWithGrace",

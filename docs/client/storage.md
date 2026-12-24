@@ -1,259 +1,163 @@
 # Storage
 
-Marmot persists its data through pluggable key/value stores: serialized MLS **group state**, local **key package** material, received **invites**, and the durable records behind ingest replay protection, fork recovery, removal, and disband. All of them share one interface, so any backend that matches its shape works — in-memory for tests, IndexedDB or LocalForage in the browser, the filesystem or SQLite on the server.
-
-## The `GenericKeyValueStore` interface
+`MarmotClient` persists everything through one `database` option: an **account database** plus **one database per group**. Each is a small set of typed tables with named, index-backed queries, so a real database (IndexedDB, SQLite) does the indexing instead of the library scanning keys in memory.
 
 ```typescript
-interface GenericKeyValueStore<T> {
-  getItem(key: string): Promise<T | null>;
-  setItem(key: string, value: T): Promise<T>;
-  removeItem(key: string): Promise<void>;
-  clear(): Promise<void>;
-  keys(): Promise<string[]>;
+import { MarmotClient } from "@internet-privacy/marmot-ts";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
+
+const client = new MarmotClient({
+  signer,
+  network,
+  database: indexedDBDatabase({ prefix: `marmot:${pubkey}` }),
+});
+```
+
+## What lives where
+
+| Database              | Tables                                                                                                              | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Account               | `keyPackages`, `invites`, `groups`, `intents`                                                                       | Your key packages (**including private keys**), received invites and seen gift wraps, the list of groups, and in-progress operations that span databases                                                                                                                                                                                                                                                                                   |
+| Group (one per group) | `group`, `history`, `disbandCandidates`, `publication`, `wrappers`, `effects`, `backfill`, `messages`, `deliveries` | The group's MLS state and lifecycle records; its [fork-history tree](/client/fork-history) as one `history` row per state, whose node fields (`history.nodes()`) all load when the group opens and whose MLS material (`history.get()`) is read on demand; disband commits under review; a commit awaiting publication; processed transport events; decrypted messages, and how each message was delivered (epoch, state, transport event) |
+
+Destroying or leaving a group drops its whole database. Values contain MLS secrets and private keys: protect storage the way you would protect a signing key.
+
+## Built-in adapters
+
+| Adapter                       | Import                                            | Use for                                                          |
+| ----------------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
+| `memoryDatabase()`            | `@internet-privacy/marmot-ts`                     | Tests, demos and throwaway sessions. Everything is lost on exit. |
+| `indexedDBDatabase(options?)` | `@internet-privacy/marmot-ts/databases/indexeddb` | Browsers and workers: one IndexedDB database per group           |
+| `sqliteDatabase(connection)`  | `@internet-privacy/marmot-ts/databases/sqlite`    | Node, Bun, Deno, React Native: any SQLite driver                 |
+
+Each adapter is its own entry point, so an app bundles only the one it imports.
+
+### IndexedDB
+
+```typescript
+const database = indexedDBDatabase({ prefix: `marmot:${pubkey}` });
+```
+
+The account lives in `<prefix>:account` and each group in `<prefix>:group:<groupId>`. Use one prefix per account.
+
+### SQLite
+
+`sqliteDatabase` takes any object with an `execute(sql, params)` method that returns result rows as plain objects. For example with `bun:sqlite`:
+
+```typescript
+import { Database } from "bun:sqlite";
+import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
+
+const db = new Database("marmot.sqlite");
+db.exec("PRAGMA journal_mode = WAL");
+const database = sqliteDatabase({
+  execute: (sql, params = []) => db.query(sql).all(...(params as any[])),
+});
+```
+
+All groups share the connection; each group's rows carry its id, and indexes cover message time, kind, author and tags. Give each account its own file (or a distinct `tablePrefix`) and dedicate the connection to the adapter.
+
+## Querying messages
+
+Messages are rows in the group's `messages` table, indexed by `kind`, `pubkey`, `createdAt` and single-letter tags. `group.store` reads them through applesauce (see [Message store](/client/history)), and you can query the table directly with any Nostr filter: NIP-01 fields and `#` tags, NIP-91 `&` tags (every value required) and NIP-50 `search` (a case-insensitive substring of the content). Results are newest first and truncated to `limit`:
+
+```typescript
+const db = group.database;
+const replies = await db.messages.query({
+  kinds: [9],
+  "#e": [parentId],
+  limit: 50,
+});
+const deliveries = await db.deliveries.byRumor(replies[0].id);
+```
+
+Each `deliveries` row records how a message arrived: the epoch it decrypted at and the fork-history state it belongs to. When a fork switch abandons the branch it arrived on, its delivery and (if it was the last one) the message are removed in the same transaction. Group message expiration also limits visibility; `messages.query()` excludes expired rows before applying its limit.
+
+## Inspecting tables
+
+Built-in adapters provide optional `all()` methods on every table and
+`database.groups.list()` to discover stored group databases, including groups
+absent from the account registry. Custom adapters may omit these diagnostic
+capabilities; check for them before calling. An unsupported enumeration is not
+an empty table.
+
+```typescript
+const database = client.database;
+if (database.groups.list) {
+  for (const id of await database.groups.list()) {
+    const group = await database.groups.open(id);
+    try {
+      if (group.wrappers.all) {
+        console.log(await group.wrappers.all());
+      }
+    } finally {
+      await group.close();
+    }
+  }
 }
 ```
 
-The interface is exported from both the root and the `./utils` subpath:
+`all()` returns independent row copies in primary-key order, unlike the
+time-ordered `messages.query()`. These reads load entire tables and can expose
+private keys and plaintext. Protect inspection output accordingly. Reads of
+different tables are not an atomic whole-database snapshot.
+
+`groups.list()` does not create databases and may omit empty ones. When it is
+unavailable, account group records and pending intents can identify known groups,
+but cannot discover unregistered storage. The demos app's **Inspect database**
+modal uses only this public API.
+
+## Transactions
+
+Every change the client makes to a group — new MLS state, fork-history nodes, the processed transport event, new or retracted messages — commits in **one group transaction**. After a crash either all of it is durable or none of it is, so a message is never shown without the state that produced it, and an event is never applied twice.
+
+Operations that touch both the account and a group database (creating, joining and destroying a group) write an `intents` row first and are finished or undone the next time the client starts.
+
+## Encryption at rest
+
+The adapters store values as given. Encrypt at the storage layer when the threat model requires it: SQLCipher or an encrypted file system for SQLite, an encrypted volume or a wrapper around IndexedDB in the browser. Index columns (message kinds, authors, timestamps and tags; epochs; invite states) must stay readable by the database to be indexed.
+
+Group databases also keep `mediaSecrets` (the encrypted-media exporter secret of each state a stored attachment was sent in, overwritten and deleted with the last message that needs it) and `mediaSecretRefs`. Downloaded files are not in the database: they live in the separate [media cache](/client/media#cache-downloaded-media) (`mediaCache`), which holds decrypted files and should be protected like the database, or wrapped with `encryptedMediaCache`.
+
+The SQLite adapter turns on `PRAGMA secure_delete`, so deleted rows, including expired messages and retired media secrets, are overwritten on disk.
+
+## Write your own adapter
+
+Implement `MarmotDatabase` from `@internet-privacy/marmot-ts`:
 
 ```typescript
-import type { GenericKeyValueStore } from "@internet-privacy/marmot-ts";
-```
-
-## All stores
-
-| Constructor option   | Value type                                    | Holds                                                                                                   | If omitted                                                            |
-| -------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `groupStateStore`    | `GenericKeyValueStore<SerializedClientState>` | Serialized MLS group state (one entry per group)                                                        | Required                                                              |
-| `keyPackageStore`    | `GenericKeyValueStore<StoredKeyPackage>`      | Local key package public + private material and publish tracking                                        | Required                                                              |
-| `inviteStore`        | `GenericKeyValueStore<StoredInviteEntry>`     | Received gift wraps and decrypted Welcome rumors                                                        | In-memory                                                             |
-| `ingestStateStore`   | `GenericKeyValueStore<Uint8Array>`            | Terminal-wrapper and convergence-effect evidence (replay suppression, acknowledged state invalidations) | In-memory; `client.ingestPersistence` reports `{ kind: "ephemeral" }` |
-| `rewindStore`        | `GenericKeyValueStore<Uint8Array>`            | The per-group [fork-history tree](/client/fork-history) used for fork recovery                          | In-memory; rebuilt from the current tip after a restart               |
-| `removedMarkerStore` | `GenericKeyValueStore<boolean>`               | Consumed removal-notification attempt and removed-membership fence                                      | Per-instance in-memory realization                                    |
-| `lifecycleStore`     | `GenericKeyValueStore<Uint8Array>`            | Disband and lifecycle intent and terminal records                                                       | Stored in `groupStateStore` under scoped keys                         |
-
-The spec requires replay evidence, fork-recovery state, and terminal records to survive a restart ([`protocol-core/durability.md`](https://github.com/marmot-protocol/marmot/blob/master/protocol-core/durability.md)). For production, back `ingestStateStore`, `rewindStore`, and `removedMarkerStore` with the same durable (ideally encrypted) storage as `groupStateStore`, and check `client.ingestPersistence.kind === "durable"` at startup.
-
-`ingestPersistence` reports ingestion evidence configuration; it does not certify the durability of every adapter. The default `lifecycleStore` uses the group-state backend. Direct `MarmotGroup` / `GroupSession` construction can omit lifecycle storage; internal disband selection still fences that instance, but `session.persistSelectedDisband()` requires a lifecycle store and throws without one.
-
-## Durable adapter requirements
-
-For restart guarantees, each successful `setItem` must durably replace the complete value at that key, and each successful `removeItem` must durably remove it. Reads must observe completed writes; `keys()` must expose the stored keys. Preserve `Uint8Array` values exactly. Serialize competing read/modify/write operations in your adapter when they share a backing database or file; the minimal file example below does not provide that coordination or atomic file replacement.
-
-An adapter can throw before writing or after forwarding a successful write. Lifecycle and retention repair tolerate both cases by repeating ordered operations; an error alone does not establish whether the write reached storage. These stores do not provide a cross-store transaction, compare-and-swap, or locking primitive. Configure all lifecycle and recovery stores durably, and retain them together across restarts. The library fences admissions within its owned engine/session during retention; applications must coordinate separate instances, processes or adapters that write the same group. Sharing a database does not supply that coordination automatically.
-
-### Retention checkpoint and restart repair
-
-Finite retention runs only after convergence genuinely settles. An active pass,
-undrained `ingest()` generator, staged publication, running callback or unresolved
-dependency postpones destructive work. Drain each ingestion batch before starting
-another. Ordinary persistence may still complete while work is unsettled; a later
-settled save can checkpoint. Scheduled convergence gets one automatic retention
-followup after callback admission releases. A storage failure is reported through
-the existing history-error path and waits for a later retry, rather than looping.
-
-The session captures exact pending publication, recovery, retraction, same-rumor
-support, state-effect and receiver dependencies under an engine admission fence.
-The durable order is:
-
-1. Flush required history bytes and wait for admitted history adapter writes.
-2. Save the live canonical ratchet projection and complete retained delivery,
-   wrapper and effect evidence projections.
-3. Publish one complete version-2 tree checkpoint: authoritative node membership,
-   logical root, original boundary provenance, receiver allowlists, temporary
-   copied snapshot projections and exact garbage-key inventory.
-4. Materialize those copied projections, delete only inventoried obsolete edge,
-   state and Commit keys, then durably clear the cleanup inventories.
-
-Until step 3 succeeds, the previous tree remains recoverable; earlier canonical
-or evidence writes do not authorize deleting its material. After step 3, complete
-checkpoint membership is the topology authority. Excluded physical keys cannot
-resurrect branches. Copied projections remain in that authority until ordinary
-snapshot keys are repaired, so interruption during a later receiver rewrite is
-also restartable. A reject-after-forward checkpoint error adopts only the
-validated exact authority actually stored and still reports the write failure.
-
-Loading validates membership, connectivity, epochs, snapshot identity, required
-Commit bytes/digests, receiver allowlists and boundary provenance. It resumes
-materialization, exact-key deletion and acknowledgement before constructing or
-activating a group. Failed repair rejects loading; missing/corrupt required
-version-2 history or a canonical tip absent from its membership never silently
-resets to a tip-only tree. Absent history is optional only when there are no exact
-owned history keys. For backward compatibility, a readable **version-1** tree
-whose tip no longer matches the saved canonical state retains its legacy
-tip-only fallback; this exception does not apply to committed version-2 authority.
-
-Adapters must atomically replace a **single complete value**, preserve bytes, and
-settle promises according to actual completion. They need no new transactional
-API. Ordered writes and repeated cleanup support failures both before and after
-forwarding; they do not make application side effects atomic with storage. See
-[Fork History](/client/fork-history) for inclusive windows, exact pins, temporary
-growth and the reviewed MDK transaction difference.
-
-### Upgrading existing stores
-
-Use the updated loader for every reader of a group before allowing it to write
-new checkpoints. Tree metadata version 1 remains readable; successful retention
-checkpointing writes version 2. Once that authority is stored, an older loader
-cannot safely resume the group. Keep the saved group state, rewind, ingestion,
-lifecycle and removal-marker stores together; no application key rename or
-store clearing is required.
-
-Wrapper records now write version 4 and read legacy records; effect records write
-version 3 and read version 2. Delivered evidence retains version 1 with stricter
-coordinate validation. Legacy terminal wrappers without authenticated source
-coordinates get an explicitly local `completedAtEpoch` once, and retire below the
-finite floor on a later checkpoint; migration does not invent an old
-authenticated epoch.
-
-Let the updated loader finish any checkpoint materialization and exact-key
-cleanup before resuming group operations. Preserve failed-repair data for a later
-retry and surface the load error; clearing a store or reopening with an older
-loader does not repair the committed authority. The adapter still needs complete
-single-value atomic writes and application-coordinated writers, as described
-above; this upgrade adds no cross-store transaction or cross-process lock.
-
-### Duplicate and completed evidence retention
-
-Sent/seen inner content identities and outer own-echo identities use authenticated
-MLS **source epochs**, rather than arrival time. Completed identities strictly
-below the finite floor retire after authority publication; equality and exact
-pending dependencies remain protected. Consuming an outer echo leaves the inner
-identity available to reject a rewrapped echo. Infinity intentionally preserves
-historical recovery and age-based duplicate evidence, while application delivery
-still obeys its independent window.
-
-Completed delivery/rewind evidence can leave the durable projection when its
-producing state is no longer retained. Completed effects retire only when their
-producing digest is no longer named by selectable membership. Prepared/applied
-wrappers, pending retractions, unacknowledged effects and their required branch
-provenance remain unfinished. A pending retraction protects surviving deliveries
-of the same inner rumor as well, until durable acknowledgement succeeds. Opaque,
-corrupt or unresolved obligations postpone pruning.
-
-Actual outbound publication pins are owned by the current session/runtime and
-released by its acknowledgement or conclusive rollback. This retention protocol
-does not add a durable outbound publication journal; it does not turn a
-process-local pending send into a restart-safe send queue.
-
-### Removal recovery ordering
-
-Recovery requires durable `groupStateStore`, `lifecycleStore`, `rewindStore`, and `removedMarkerStore`. The removal-attribution record identifies the authenticated removal, its exact active parent and the local member. A winning retained branch must replay legally from that parent and restore the same local identity and leaf. A boolean marker alone cannot establish that proof.
-
-The session writes recovery authority first, saves the active snapshot and retained history, reads and validates the saved snapshot, clears the removal marker, then deletes the attribution record last. Until that sequence finishes, public membership remains `removed` and outbound work stays blocked, even if an active snapshot is already saved or the marker was cleared before an adapter threw. Loading and activation revalidate the durable authority and finish interrupted cleanup. Missing, malformed or mismatched evidence leaves the group fenced; it never authorizes clearing a legacy marker.
-
-### Terminal disband ordering
-
-Canonical disband selection fences the running instance before observers or storage calls. Persistence then writes a versioned terminal intent containing authenticated terminal evidence and a scrubbed repair shell, the terminal tombstone, and the registry shell, followed by repeatable cleanup. Intent or tombstone authority takes precedence over a stale live snapshot on restart. Existing terminal tombstones remain readable.
-
-Selection also closes ordinary session history saves. Cleanup waits for already-started history adapter writes to settle before purging plaintext, so an overlapping send cannot recreate history after the purge. Pending retractions still preserve their required history and provenance until acknowledged.
-
-**The restart guarantee begins at the first successful recoverable terminal write.** A crash before that write can reload the previous durable active snapshot. With no lifecycle storage, only the in-process fence is available. Later write or cleanup failures leave terminal work available for retry during activation or ingestion; they cannot reopen the send gate once terminal authority is durable.
-
-### Shared keys and unfinished work
-
-Storage roles may share a physical backend, including different adapter objects over the same database. Keep the library's scoped keys intact: terminal cleanup removes only completed work, and tree purge owns only its metadata, edge, state and commit keys. Do not implement group cleanup as `clear()` or deletion of every group-prefixed key while other roles still own records there.
-
-Prepared wrapper records and unacknowledged convergence effects survive terminal cleanup. Delivered-message evidence, pending history retractions and their branch provenance remain until retraction acknowledgement succeeds. Both durable `ingestStateStore` and `rewindStore` are required to validate and retry those retractions after restart. Custom history adapters must make message removal idempotent and resolve only after persistence succeeds. Applications acknowledge applied state effects with `session.acknowledgeConvergenceEffect(result)`; failed acknowledgement leaves the effect replayable. Finite retention releases obsolete completed protocol evidence, while unfinished work can exceed the nominal horizon. Application rumor history and custom media remain [application-owned](/client/history#retention-and-backfill).
-
-### Callback delivery boundary
-
-Removal markers and a tombstone's `notificationState: "delivered"` record a **consumed callback attempt**, written before external listeners run. Durable records suppress repeated attempts on restart, but a crash or an error after forwarding the consumed record can lose a callback that never ran. This is an at-most-once callback-attempt boundary, not exactly-once callback execution or an atomic transaction with application side effects. Durable membership and terminal authority are independent of callback success. Use [group status](/client/marmot-group#removal-and-terminal-disband) to reconcile application state after loading.
-
-- **`SerializedClientState`** is a `Uint8Array` — the encoded MLS client state.
-- **`StoredKeyPackage`** carries a key package's public package plus its private key material and publish tracking. Treat it as **secret**.
-
-::: warning Key package material is sensitive
-`keyPackageStore` holds private keys. Use a store with the same protection you would give any signing key, and never share an instance across user accounts.
-:::
-
-## In-memory store
-
-For tests and short-lived processes, the `./extra` subpath ships an in-memory implementation:
-
-```typescript
-import { InMemoryKeyValueStore } from "@internet-privacy/marmot-ts/extra";
-
-import type { SerializedClientState } from "@internet-privacy/marmot-ts";
-import type {
-  StoredInviteEntry,
-  StoredKeyPackage,
-} from "@internet-privacy/marmot-ts/client";
-
-const groupStateStore = new InMemoryKeyValueStore<SerializedClientState>();
-const keyPackageStore = new InMemoryKeyValueStore<StoredKeyPackage>();
-const inviteStore = new InMemoryKeyValueStore<StoredInviteEntry>();
-```
-
-## LocalForage (browser)
-
-[LocalForage](https://github.com/localForage/localForage) instances satisfy `GenericKeyValueStore` directly (IndexedDB/WebSQL/localStorage under the hood):
-
-```typescript
-import localforage from "localforage";
-
-const groupStateStore = localforage.createInstance({ name: "marmot-groups" });
-const keyPackageStore = localforage.createInstance({ name: "marmot-keys" });
-```
-
-## Custom backend
-
-Any object with the five methods works. A minimal adapter over a load/persist pair (for example a file):
-
-```typescript
-import type { GenericKeyValueStore } from "@internet-privacy/marmot-ts";
-
-function fileStore<T>(
-  load: () => Promise<Record<string, T>>,
-  persist: (all: Record<string, T>) => Promise<void>,
-): GenericKeyValueStore<T> {
-  return {
-    async getItem(key) {
-      return (await load())[key] ?? null;
-    },
-    async setItem(key, value) {
-      const all = await load();
-      all[key] = value;
-      await persist(all);
-      return value;
-    },
-    async removeItem(key) {
-      const all = await load();
-      delete all[key];
-      await persist(all);
-    },
-    async clear() {
-      await persist({});
-    },
-    async keys() {
-      return Object.keys(await load());
-    },
+interface MarmotDatabase {
+  account: MarmotAccountDatabase;
+  groups: {
+    open(groupId: string): Promise<MarmotGroupDatabase>;
+    drop(groupId: string): Promise<void>;
   };
 }
 ```
 
-Stored values include `Uint8Array`s (`SerializedClientState`, `StoredKeyPackage`, and the `Uint8Array` stores above). Use a binary-safe encoding such as structured clone, CBOR, or base64 per field. Plain `JSON.stringify` silently corrupts them.
+Requirements:
 
-## Per-account isolation
+- `transaction(fn)` is **all-or-nothing** across every table and resolves only once durable. Reads inside `fn` see its own writes.
+- `fn` only awaits the transaction's own methods: the library prepares every value before the transaction opens, which keeps IndexedDB transactions alive.
+- Reads outside a transaction see committed data.
+- Index the columns each query names: `wrappers.deleteBelow` by `epoch`, `messages.query` by time, kind, author and tags, `deliveries.byRumor` / `countByRumor` by `rumorId`, `deliveries.withEvidence` (rows that still hold `evidence`), and `invites.byState` / `byRumor`.
+- `messages.query(filter)` answers one Nostr filter. `compileMessageFilter` and `matchesMessage` (from `@internet-privacy/marmot-ts/client`) define the matching rules, `indexTags` the tag keys to index, and `selectMessages` answers a filter over rows you have loaded, for clauses your store cannot index.
+- For group message expiration, persist optional `expiresAt` values as exact Unix seconds. Implement `due(now)` and `nextExpiry()` on the message and delivery tables, including their transaction views. Compare deadlines numerically: the decimal string `"100"` expires after `"99"`. A deadline equal to `now` is already due.
+- Persist `messageRetention` with the same transaction as the accepted rumor. Its entry records the original deadline (or `null` for no timer) without storing the body, so redelivery of the same rumor ID cannot extend or reverse expiry.
+- `deliveries.withWitness()` returns ciphertext-only rows retained for fork resolution after their plaintext expires. Exclude those rows from `countByRumor()`; they do not support displaying the message. Use transaction `allForCleanup()` when removing all messages or deliveries, including hidden rows.
+- Store `mediaSecrets` and `mediaSecretRefs` rows and the group record's `mediaSecretsRetiredThroughEpoch` and `mediaSecretsBackfilled` fields as given; the client uses them to keep each attachment's key for exactly as long as its message.
+- `history.nodes()` returns only each row's node fields, so a group opens without reading MLS snapshots. If your store cannot read part of a record, keep the node fields and the MLS material apart (the IndexedDB adapter uses two object stores), write and delete both halves together, and throw from `history.get` if only one half is found.
+- Store `Uint8Array` fields byte for byte. They are always top-level row fields (MLS states, messages and key packages), so each can have its own binary column; nested objects (Nostr events, tag lists, small lifecycle records) never contain bytes and can be stored as plain JSON.
+- One `MarmotDatabase` holds one account. Run only one `MarmotClient` at a time over it.
 
-Each user account **must** use completely isolated stores (all of the stores above) — mixing key package material between accounts would leak private keys. Namespace your stores by the account's public key:
+The IndexedDB and SQLite adapters in `src/databases` are complete reference implementations, and both pass the same conformance suite as the in-memory database.
 
-```typescript
-const store = localforage.createInstance({ name: `marmot-${pubkey}` });
-```
+## Upgrading from v0.9
 
-See [Multi-Account Support](/client/marmot-client#multi-account-support) for the full pattern.
-
-## Encrypted store (demo only)
-
-The `./extra` subpath also exports `EncryptedKeyValueStore`, a password-encrypting wrapper.
-
-::: danger Not for production
-`EncryptedKeyValueStore` is a demonstration of the wrapping pattern only. It is **not** a secure at-rest encryption scheme — use platform key storage (Keychain, DPAPI, libsecret, WebCrypto + a hardware-backed key) for real deployments.
-:::
+`migrateV09Database()` from `@internet-privacy/marmot-ts/databases/migrate-v0.9` copies the v0.9 key-value stores into any `MarmotDatabase`. See [Migrating from v0.9](/client/migrating-from-v0.9).
 
 ## Next steps
 
-- **[MarmotClient](/client/marmot-client)** — wiring stores into the client
-- **[History](/client/history)** — message history is a separate, optional backend
-- **[Client State](/core/state)** — what gets serialized into `groupStateStore`
+- [History](/client/history): reading decrypted messages
+- [Multi-account](/client/multi-account): isolated storage for each account
+- [Network](/client/network): the other adapter `MarmotClient` needs
